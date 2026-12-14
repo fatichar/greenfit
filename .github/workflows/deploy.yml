@@ -161,6 +161,12 @@ jobs:
                 name: "$PM2_APP_NAME",
                 cwd: "$DEPLOY_PATH/current",
                 script: "server.js",
+                // Cluster mode lets "pm2 reload" start the new worker and wait
+                // for it to listen before stopping the old one (no 502 gap).
+                exec_mode: "cluster",
+                instances: 1,
+                listen_timeout: 15000,
+                kill_timeout: 5000,
                 env: {
                   NODE_ENV: "production",
                   PORT: "$APP_PORT",
@@ -174,8 +180,23 @@ jobs:
           };
           PM2_CONFIG
 
-          pm2 delete "$PM2_APP_NAME" >/dev/null 2>&1 || true
-          pm2 start "$DEPLOY_PATH/ecosystem.config.cjs" --update-env
+          # Zero-downtime switch: reload a running cluster-mode app in place.
+          # A missing app, or one still in fork mode (exec mode cannot change
+          # on reload), is (re)started once instead.
+          CURRENT_MODE="$(pm2 jlist 2>/dev/null | node -e '
+            let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+              try {
+                const app = JSON.parse(s).find((p) => p.name === process.argv[1]);
+                process.stdout.write(app ? app.pm2_env.exec_mode : "");
+              } catch { process.stdout.write(""); }
+            });' "$PM2_APP_NAME")"
+
+          if [ "$CURRENT_MODE" = "cluster_mode" ]; then
+            pm2 reload "$DEPLOY_PATH/ecosystem.config.cjs" --update-env
+          else
+            pm2 delete "$PM2_APP_NAME" >/dev/null 2>&1 || true
+            pm2 start "$DEPLOY_PATH/ecosystem.config.cjs" --update-env
+          fi
           pm2 save
 
           PM2_BIN="$(command -v pm2)"
